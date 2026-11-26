@@ -35,6 +35,7 @@ export default function MyRequestDetailPage({
   const next = nextSteps({
     endorsement: request.endorsement,
     postingStartDate: request.postingStartDate,
+    visitSlot: request.visitSlot,
     status: request.status,
     serviceCode: request.serviceCode,
     formData: request.formData,

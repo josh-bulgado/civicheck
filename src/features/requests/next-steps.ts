@@ -1,4 +1,4 @@
-import { onTimeRegistrationDeadline, onTimeRegistrationNotice } from "./on-time-registration";
+import { onTimeRegistrationNotice } from "./on-time-registration";
 import { needsMarriagePosting, postingToday } from "./marriage-posting";
 import { endorsementClaimingSteps, endorsementWaitingMessage, type EndorsementDetails } from "./electronic-endorsement-release";
 import { getLogNote, hasCurrentOriginalDocumentCheck } from "~/features/requests/request-workflow";
@@ -13,6 +13,7 @@ export type NextStepsView =
 interface NextStepsInput {
   endorsement?: EndorsementDetails | null;
   postingStartDate?: string | null;
+  visitSlot?: { stage: string; visit_at: string } | null;
   status: string;
   serviceCode?: string | null;
   formData?: Record<string, unknown>;
@@ -42,20 +43,15 @@ function hasPostingPeriod(serviceCode?: string | null) {
     code.startsWith("RA9048") || code.startsWith("RA10172");
 }
 
-function suggestedVisit(stageAt: string, purpose: string, now: Date, deadline?: string) {
-  const day = new Date(`${postingToday(new Date(stageAt))}T00:00:00Z`);
-  do {
-    day.setUTCDate(day.getUTCDate() + 1);
-  } while (day.getUTCDay() === 0 || day.getUTCDay() === 6);
-
-  const visitDate = day.toISOString().slice(0, 10);
-  if (deadline && visitDate > deadline) return null;
-
-  const visitAt = `${visitDate}T09:00:00+08:00`;
-  if (now.getTime() > Date.parse(visitAt)) {
+function suggestedVisit(input: NextStepsInput, purpose: string, now: Date) {
+  const slot = input.visitSlot;
+  if (!slot || slot.stage !== input.status) return null;
+  const visitAt = new Date(slot.visit_at);
+  if (!Number.isFinite(visitAt.getTime())) return null;
+  if (now > visitAt) {
     return `Your suggested visit time has passed. Go to the CCRO during office hours ${purpose}`;
   }
-  return `Go to the CCRO office ${purpose} on ${formatDateKey(visitDate)} at ${formatOfficeTime(visitAt)} (suggested visit time)`;
+  return `Go to the CCRO office ${purpose} on ${formatDateKey(postingToday(visitAt))} at ${formatOfficeTime(slot.visit_at)} (suggested visit time)`;
 }
 /**
  * Digital validation does not replace the physical check, so once a request is
@@ -80,10 +76,8 @@ export function nextSteps(input: NextStepsInput, now = new Date()): NextStepsVie
     }
     const logs = visitLogs(input);
     const originalsChecked = hasCurrentOriginalDocumentCheck(logs);
-    const processing = logs.reverse().find((log) => log.actionStatus === "processing");
-    const deadline = onTimeRegistrationDeadline(input.serviceCode, input.formData ?? {}, postingToday(now));
-    const visit = processing && !originalsChecked
-      ? suggestedVisit(processing.createdAt, "for final validation", now, deadline?.deadline)
+    const visit = !originalsChecked
+      ? suggestedVisit(input, "for final validation", now)
       : null;
     const delayedDeathPayment = input.serviceCode === "DEATH_DELAYED" && input.postingStartDate
       ? input.paymentStatus === "verified"
@@ -143,10 +137,7 @@ export function nextSteps(input: NextStepsInput, now = new Date()): NextStepsVie
       return { kind: "steps", steps: ["Read CCRO's reply in the messages"] };
     }
     const instruction = readyForReleaseInstruction(input.paymentStatus, input.feesDue);
-    const ready = hasPostingPeriod(input.serviceCode) && (input.paymentStatus === "verified" || input.feesDue > 0)
-      ? visitLogs(input).reverse().find((log) => log.actionStatus === "ready_for_release")
-      : undefined;
-    const visit = ready && suggestedVisit(ready.createdAt, "to claim your document", now);
+    const visit = suggestedVisit(input, "to claim your document", now);
     if (visit) {
       return { kind: "steps", steps: [visit, ...(input.paymentStatus === "verified" ? [] : [instruction])] };
     }

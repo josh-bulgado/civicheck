@@ -11,6 +11,7 @@ describe("suggested CCRO visit", () => {
   const input = {
     status: "processing", serviceCode: "CTC-LOCAL", paymentStatus: "unpaid", feesDue: 150,
     allowsMessages: false, attachments: [], logs: [processing],
+    visitSlot: { stage: "processing", visit_at: "2026-12-07T01:15:00Z" },
   };
   const beforeVisit = new Date("2026-12-04T12:00:00+08:00");
   const visitInstruction = (over: Partial<Parameters<typeof nextSteps>[0]> = {}, now = beforeVisit) => {
@@ -18,11 +19,11 @@ describe("suggested CCRO visit", () => {
     return result?.kind === "steps" ? result.steps[0] : undefined;
   };
   const scheduled = (date: string) =>
-    `Go to the CCRO office for final validation on ${formatDateKey(date)} at 9:00 AM (suggested visit time)`;
+    `Go to the CCRO office for final validation on ${formatDateKey(date)} at 9:15 AM (suggested visit time)`;
   const office = "Go to the CCRO office for final validation";
 
   it.each(["CTC-LOCAL", "OTCOLB-MARITAL", "OTCOLB-NONMARITAL", "MARRIAGE_ONTIME", "DEATH_ONTIME", "ELEC_ENDORSEMENT"])(
-    "uses Monday at 9 AM Philippine time after a Friday validation for %s", (serviceCode) => {
+    "shows the saved Philippine visit time for %s", (serviceCode) => {
       expect(visitInstruction({ serviceCode })).toBe(scheduled("2026-12-07"));
     },
   );
@@ -36,15 +37,17 @@ describe("suggested CCRO visit", () => {
       expect(visitInstruction({ serviceCode, logs })).toBe("Wait for CCRO to mark your request Ready for Release.");
       expect(visitInstruction({ serviceCode, status: "ready_for_release", logs })).not.toContain("suggested visit time");
       expect(visitInstruction(
-        { serviceCode, status: "ready_for_release", logs: [...logs, ready] },
+        { serviceCode, status: "ready_for_release", logs: [...logs, ready],
+          visitSlot: { stage: "ready_for_release", visit_at: "2026-12-21T02:00:00Z" } },
         new Date(ready.createdAt),
-      )).toBe(`Go to the CCRO office to claim your document on ${formatDateKey("2026-12-21")} at 9:00 AM (suggested visit time)`);
+      )).toBe(`Go to the CCRO office to claim your document on ${formatDateKey("2026-12-21")} at 10:00 AM (suggested visit time)`);
     },
   );
 
   it("keeps the fee instruction alongside a posting-service claiming visit", () => {
     const result = nextSteps({
       ...input, serviceCode: "MARRIAGE_LICENSE", status: "ready_for_release",
+      visitSlot: { ...input.visitSlot, stage: "ready_for_release" },
       logs: [{ ...processing, actionStatus: "ready_for_release" }],
     }, beforeVisit);
     expect(result).toEqual({ kind: "steps", steps: [
@@ -65,17 +68,15 @@ describe("suggested CCRO visit", () => {
     expect(visitInstruction({ logs }, new Date("2026-12-07T10:00:00+08:00"))).toContain("suggested visit time has passed");
   });
 
-  it("keeps immediate office guidance when the visit would fall after the registration deadline", () => {
-    expect(visitInstruction({ serviceCode: "DEATH_ONTIME", formData: { event_date: "2026-11-05" } })).toBe(office);
+  it("keeps immediate office guidance when no slot was assigned", () => {
+    expect(visitInstruction({ serviceCode: "DEATH_ONTIME", visitSlot: null })).toBe(office);
   });
 
   it("omits the time for inquiries, walk-ins, checked originals, and older requests without a timestamp", () => {
-    expect(visitInstruction({ serviceCode: "EMAIL_INQUIRY", allowsMessages: true })).toBe(office);
-    expect(visitInstruction({ formData: { intake_channel: "walk_in" } })).toBe(office);
-    for (const actionStatus of ["walk_in_accepted", "hard_copies_validated"]) {
-      expect(visitInstruction({ logs: [processing, { ...processing, actionStatus }] })).toBe(office);
-    }
-    expect(visitInstruction({ logs: [] })).toBe(office);
+    expect(visitInstruction({ serviceCode: "EMAIL_INQUIRY", allowsMessages: true, visitSlot: null })).toBe(office);
+    expect(visitInstruction({ formData: { intake_channel: "walk_in" }, visitSlot: null })).toBe(office);
+    expect(visitInstruction({ logs: [processing, { ...processing, actionStatus: "hard_copies_validated" }] })).toBe(office);
+    expect(visitInstruction({ logs: [], visitSlot: null })).toBe(office);
   });
 });
 
