@@ -1,7 +1,9 @@
-import { onTimeRegistrationNotice } from "./on-time-registration";
+import { onTimeRegistrationDeadline, onTimeRegistrationNotice } from "./on-time-registration";
+import { needsMarriagePosting, postingToday } from "./marriage-posting";
 import { endorsementClaimingSteps, endorsementWaitingMessage, type EndorsementDetails } from "./electronic-endorsement-release";
-import { getLogNote } from "~/features/requests/request-workflow";
+import { getLogNote, hasCurrentOriginalDocumentCheck } from "~/features/requests/request-workflow";
 import { readyForReleaseInstruction } from "~/features/services/release-instructions";
+import { formatDateKey, formatOfficeTime } from "~/lib/date";
 
 /** What the applicant is told to do next on their request page. */
 export type NextStepsView =
@@ -22,18 +24,46 @@ interface NextStepsInput {
     subjectRole: string | null;
     verificationStatus: string;
   }[];
-  logs: { actionStatus: string; remarks: string | null }[];
+  logs: { actionStatus: string; remarks: string | null; createdAt?: string }[];
 }
 
+function visitLogs(input: NextStepsInput) {
+  const code = input.serviceCode?.toUpperCase();
+  if (!code || input.formData?.intake_channel === "walk_in" || input.allowsMessages || code === "EMAIL_INQUIRY" ||
+    input.logs.some((log) => log.actionStatus === "walk_in_accepted")) return [];
 
+  return input.logs.flatMap(({ actionStatus, createdAt }) =>
+    createdAt && Number.isFinite(Date.parse(createdAt)) ? [{ actionStatus, createdAt }] : []);
+}
 
+function hasPostingPeriod(serviceCode?: string | null) {
+  const code = serviceCode?.toUpperCase() ?? "";
+  return needsMarriagePosting(code) || code === "BIRTH_DELAYED" || code.startsWith("DCOLB-") ||
+    code.startsWith("RA9048") || code.startsWith("RA10172");
+}
+
+function suggestedVisit(stageAt: string, purpose: string, now: Date, deadline?: string) {
+  const day = new Date(`${postingToday(new Date(stageAt))}T00:00:00Z`);
+  do {
+    day.setUTCDate(day.getUTCDate() + 1);
+  } while (day.getUTCDay() === 0 || day.getUTCDay() === 6);
+
+  const visitDate = day.toISOString().slice(0, 10);
+  if (deadline && visitDate > deadline) return null;
+
+  const visitAt = `${visitDate}T09:00:00+08:00`;
+  if (now.getTime() > Date.parse(visitAt)) {
+    return `Your suggested visit time has passed. Go to the CCRO during office hours ${purpose}`;
+  }
+  return `Go to the CCRO office ${purpose} on ${formatDateKey(visitDate)} at ${formatOfficeTime(visitAt)} (suggested visit time)`;
+}
 /**
  * Digital validation does not replace the physical check, so once a request is
  * processing, applicants bring hard copies for final validation.
  *
  * Null for a request that has ended (released or rejected): there is no next.
  */
-export function nextSteps(input: NextStepsInput): NextStepsView | null {
+export function nextSteps(input: NextStepsInput, now = new Date()): NextStepsView | null {
   const { status } = input;
 
   if (status === "released" || status === "rejected" || status === "cancelled") return null;
@@ -48,20 +78,31 @@ export function nextSteps(input: NextStepsInput): NextStepsView | null {
         ...(input.paymentStatus !== "verified" ? ["Pay the service fee at the CCRO cashier. Payment does not mean the final certificate is ready."] : []),
       ] };
     }
+    const logs = visitLogs(input);
+    const originalsChecked = hasCurrentOriginalDocumentCheck(logs);
+    const processing = logs.reverse().find((log) => log.actionStatus === "processing");
+    const deadline = onTimeRegistrationDeadline(input.serviceCode, input.formData ?? {}, postingToday(now));
+    const visit = processing && !originalsChecked
+      ? suggestedVisit(processing.createdAt, "for final validation", now, deadline?.deadline)
+      : null;
+    const delayedDeathPayment = input.serviceCode === "DEATH_DELAYED" && input.postingStartDate
+      ? input.paymentStatus === "verified"
+        ? "Payment is verified. Wait for the posting period and registration to finish before claiming."
+        : "Pay at the CCRO cashier, then wait for the posting period and registration to finish before claiming."
+      : null;
+    if (originalsChecked && hasPostingPeriod(input.serviceCode)) {
+      return { kind: "steps", steps: [delayedDeathPayment ?? "Wait for CCRO to mark your request Ready for Release."] };
+    }
     return {
       kind: "steps",
       ...notice,
       steps: [
-        "Go to the CCRO office for final validation",
+        visit ?? "Go to the CCRO office for final validation",
         "Bring your original documents and hard copies of your requirements",
         "Bring your tracking number (a printout of your acknowledgment, or write it down)",
         ...(input.serviceCode === "ELEC_ENDORSEMENT" && input.paymentStatus !== "verified"
           ? ["Pay the service fee at the CCRO cashier. Payment does not mean the final certificate is ready."] : []),
-        ...(input.serviceCode === "DEATH_DELAYED" && input.postingStartDate
-          ? [input.paymentStatus === "verified"
-            ? "Payment is verified. Wait for the posting period and registration to finish before claiming."
-            : "Pay at the CCRO cashier, then wait for the posting period and registration to finish before claiming."]
-          : []),
+        ...(delayedDeathPayment ? [delayedDeathPayment] : []),
       ],
     };
   }
@@ -101,10 +142,15 @@ export function nextSteps(input: NextStepsInput): NextStepsView | null {
     if (input.allowsMessages) {
       return { kind: "steps", steps: ["Read CCRO's reply in the messages"] };
     }
-    return {
-      kind: "steps",
-      steps: [readyForReleaseInstruction(input.paymentStatus, input.feesDue)],
-    };
+    const instruction = readyForReleaseInstruction(input.paymentStatus, input.feesDue);
+    const ready = hasPostingPeriod(input.serviceCode) && (input.paymentStatus === "verified" || input.feesDue > 0)
+      ? visitLogs(input).reverse().find((log) => log.actionStatus === "ready_for_release")
+      : undefined;
+    const visit = ready && suggestedVisit(ready.createdAt, "to claim your document", now);
+    if (visit) {
+      return { kind: "steps", steps: [visit, ...(input.paymentStatus === "verified" ? [] : [instruction])] };
+    }
+    return { kind: "steps", steps: [instruction] };
   }
 
   if (status === "incomplete") {
